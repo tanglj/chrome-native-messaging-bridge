@@ -1,4 +1,4 @@
-import { DEFAULT_NATIVE_HOSTS, DEFAULT_WEB_ORIGINS, NATIVE_HOST_NAME } from "./config.js";
+import { DEFAULT_NATIVE_HOSTS, DEFAULT_WEB_ORIGINS, NATIVE_HOST_NAME, PAGE_JWT_CACHE_KEY } from "./config.js";
 
 const nativeHosts = new Map();
 const STORAGE_KEY = "nativeHostManager";
@@ -141,6 +141,207 @@ function sanitizeHeaders(headers) {
   return result;
 }
 
+// 通用 fetch 不接受任意自定义头；只有显式的 jwt 字段才生成固定的鉴权头。
+function buildFetchHeaders(headers, jwt) {
+  const result = sanitizeHeaders(headers);
+  if (typeof jwt === "string" && jwt.trim()) {
+    result.Authorization = `Cloud-IDE-JWT ${jwt.trim()}`;
+  }
+  return result;
+}
+
+// 此函数会被序列化后注入目标页面执行，因此必须完全自包含。
+function extractJwtFromPageStorage() {
+  const looksLikeJwt = (value) => {
+    if (typeof value !== "string") return false;
+    const parts = value.trim().split(".");
+    return parts.length === 3 && parts.every((part) => /^[A-Za-z0-9_-]+$/.test(part));
+  };
+
+  const storages = [];
+  try { storages.push(window.localStorage); } catch { /* storage may be blocked */ }
+  try { storages.push(window.sessionStorage); } catch { /* storage may be blocked */ }
+
+  const candidates = [];
+  for (const storage of storages) {
+    const keys = [];
+    try {
+      for (let i = 0; i < storage.length; i += 1) keys.push(storage.key(i));
+    } catch { continue; }
+    for (const key of keys) {
+      let raw;
+      try { raw = storage.getItem(key); } catch { continue; }
+      if (!raw) continue;
+      let value = raw;
+      if (/^["']/.test(raw)) {
+        try { value = JSON.parse(raw); } catch { /* keep raw */ }
+      }
+      if (typeof value !== "string") continue;
+      const named = /(jwt|token|auth|credential|session)/i.test(key);
+      if (looksLikeJwt(value)) {
+        candidates.push({ value, score: named ? 3 : 2, key });
+      } else if (named && value.length >= 24) {
+        candidates.push({ value, score: 1, key });
+      }
+    }
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0].value;
+}
+
+// 页面域名只声明在 manifest.json 的 content_scripts.matches 中，这里动态读取，避免两处维护。
+function getPageUrlPatterns() {
+  const scripts = chrome.runtime.getManifest().content_scripts || [];
+  return scripts.flatMap((entry) => entry.matches || []);
+}
+
+async function readJwtFromTab(tabId) {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: extractJwtFromPageStorage
+  });
+  const jwt = results?.[0]?.result;
+  return typeof jwt === "string" && jwt.trim() ? jwt.trim() : null;
+}
+
+async function readJwtFromOpenTabs() {
+  for (const pattern of getPageUrlPatterns()) {
+    if (!await chrome.permissions.contains({ origins: [pattern] })) continue;
+    const tabs = await chrome.tabs.query({ url: pattern });
+    for (const tab of tabs) {
+      try {
+        const jwt = await readJwtFromTab(tab.id);
+        if (jwt) return jwt;
+      } catch {
+        // 标签页可能跳转或受限，继续尝试其他页面。
+      }
+    }
+  }
+  return null;
+}
+
+async function cacheJwt(jwt) {
+  await chrome.storage.local.set({ [PAGE_JWT_CACHE_KEY]: { jwt, updatedAt: Date.now() } });
+}
+
+async function getCachedJwt() {
+  const result = await chrome.storage.local.get(PAGE_JWT_CACHE_KEY);
+  const entry = result?.[PAGE_JWT_CACHE_KEY];
+  return typeof entry?.jwt === "string" && entry.jwt.trim() ? entry.jwt.trim() : null;
+}
+
+async function syncJwtFromTab(tabId) {
+  try {
+    const jwt = await readJwtFromTab(tabId);
+    if (jwt) await cacheJwt(jwt);
+  } catch {
+    // 页面尚未加载完成或不可注入时保留上一次缓存。
+  }
+}
+
+async function findPageJwt() {
+  const live = await readJwtFromOpenTabs();
+  if (live) {
+    await cacheJwt(live);
+    return live;
+  }
+  const cached = await getCachedJwt();
+  if (cached) return cached;
+  throw new Error("尚未获取页面 JWT。请打开并登录目标站点一次，插件会自动同步。");
+}
+
+async function listPageTabs() {
+  const result = [];
+  for (const pattern of getPageUrlPatterns()) {
+    if (!await chrome.permissions.contains({ origins: [pattern] })) continue;
+    result.push(...await chrome.tabs.query({ url: pattern }));
+  }
+  return result;
+}
+
+// 若没有可用的目标站点标签页，自动在后台创建一个，用户无需手动保持页面打开。
+async function ensurePageTab() {
+  const existing = await listPageTabs();
+  if (existing.length) return existing[0];
+
+  const firstPattern = getPageUrlPatterns()[0];
+  if (!firstPattern) {
+    throw new Error("未配置页面上下文站点，请检查 manifest.json 的 content_scripts.matches。");
+  }
+  const tab = await chrome.tabs.create({ url: firstPattern.replace(/\/\*$/, "/"), active: false });
+  await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      chrome.tabs.onUpdated.removeListener(listener);
+      reject(new Error("等待目标页面加载超时。"));
+    }, 15000);
+    const listener = (tabId, changeInfo) => {
+      if (tabId === tab.id && changeInfo.status === "complete") {
+        clearTimeout(timeout);
+        chrome.tabs.onUpdated.removeListener(listener);
+        resolve();
+      }
+    };
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+  await sleep(800);
+  return tab;
+}
+
+// 在已登录的目标站点标签页页面上下文里发起 fetch，使 Origin/Referer/UA/Cookie 全部来自真实页面。
+async function pageFetchInContext(request) {
+  if (!await isAllowedUrl(request.url)) {
+    throw new Error(`URL is not allowed: ${request.url}`);
+  }
+  const method = (request.method || "GET").toUpperCase();
+  if (!["GET", "POST"].includes(method)) {
+    throw new Error(`HTTP method is not allowed: ${method}`);
+  }
+  const tab = await ensurePageTab();
+  const jwt = await findPageJwt();
+  const headers = buildFetchHeaders(request.headers, jwt);
+  const args = [{
+    url: request.url,
+    method,
+    headers,
+    body: method === "GET" ? undefined : request.body
+  }];
+
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      world: "MAIN",
+      func: async (options) => {
+        try {
+          const response = await fetch(options.url, {
+            method: options.method,
+            headers: options.headers,
+            body: options.body,
+            credentials: "include"
+          });
+          const text = await response.text();
+          return {
+            status: response.status,
+            redirected: response.redirected,
+            url: response.url,
+            location: response.headers.get("location") || "",
+            contentType: response.headers.get("content-type") || "",
+            body: text
+          };
+        } catch (error) {
+          return { error: String(error?.message || error) };
+        }
+      },
+      args
+    });
+    const result = results?.[0]?.result;
+    if (result && !result.error) return result;
+    throw new Error(result?.error || "页面上下文请求失败。");
+  } catch (error) {
+    throw new Error(`页面上下文请求失败：${String(error?.message || error)}`);
+  }
+}
+
 async function getCookieHeader(url) {
   if (!await isAllowedUrl(url)) {
     throw new Error(`URL is not allowed: ${url}`);
@@ -163,7 +364,7 @@ async function browserFetch(request) {
 
   const response = await fetch(url, {
     method,
-    headers: sanitizeHeaders(request.headers),
+    headers: buildFetchHeaders(request.headers, request.jwt),
     body: method === "GET" ? undefined : request.body,
     credentials: "include",
     redirect: "manual"
@@ -189,6 +390,8 @@ async function handleHostRequest(message) {
       return { pong: true, time: new Date().toISOString() };
     case "fetch":
       return browserFetch(message);
+    case "fetchWithJwt":
+      return pageFetchInContext(message);
     case "getCookieHeader":
       return { cookieHeader: await getCookieHeader(message.url) };
     default:
@@ -201,7 +404,7 @@ function isBridgeRequest(message) {
     message &&
     typeof message === "object" &&
     typeof message.type === "string" &&
-    ["ping", "fetch", "getCookieHeader"].includes(message.type) &&
+    ["ping", "fetch", "fetchWithJwt", "getCookieHeader"].includes(message.type) &&
     !("ok" in message)
   );
 }
@@ -337,6 +540,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }
     if (message?.type === "browserFetch") {
       sendResponse({ ok: true, result: await browserFetch(message) });
+      return;
+    }
+    if (message?.type === "fetchWithJwt") {
+      sendResponse({ ok: true, result: await pageFetchInContext(message) });
+      return;
+    }
+    if (message?.type === "syncPageJwt") {
+      await syncJwtFromTab(_sender?.tab?.id);
+      sendResponse({ ok: true });
       return;
     }
     if (message?.type === "getCookieHeader") {

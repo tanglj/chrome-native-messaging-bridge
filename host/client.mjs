@@ -23,6 +23,7 @@ function printUsage() {
   node host/client.mjs health
   node host/client.mjs ping
   node host/client.mjs fetch <url>
+  node host/client.mjs fetch-jwt <url>   # 从已登录 TRAE 页面读取 JWT
 `);
 }
 
@@ -56,6 +57,19 @@ async function main() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ type: "fetch", url, method: "GET" })
+    }), null, 2));
+    return;
+  }
+
+  if (command === "fetch-jwt") {
+    const url = args[0];
+    if (!url) {
+      throw new Error("Missing URL.");
+    }
+    console.log(JSON.stringify(await request("/rpc", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "fetchWithJwt", url, method: "GET" })
     }), null, 2));
     return;
   }

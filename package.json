@@ -7,6 +7,7 @@
   "scripts": {
     "start:host": "node ./host/native-host.mjs",
     "start:client": "node ./host/client.mjs",
+    "verify:fetch-auth": "node ./scripts/verify-fetch-auth.mjs",
     "install:host": "sh ./install.sh",
     "uninstall:host": "sh ./uninstall.sh",
     "install:host:win": "powershell -NoProfile -ExecutionPolicy Bypass -File ./install.ps1",
