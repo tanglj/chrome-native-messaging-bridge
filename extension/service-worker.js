@@ -128,7 +128,7 @@ function getHeader(headers, name) {
 
 function sanitizeHeaders(headers) {
   const result = {};
-  const allowed = new Set(["accept", "content-type"]);
+  const allowed = new Set(["accept", "content-type", "x-group-id"]);
   if (!headers || typeof headers !== "object") {
     return result;
   }
@@ -196,6 +196,16 @@ function getPageUrlPatterns() {
   return scripts.flatMap((entry) => entry.matches || []);
 }
 
+// pageUrl 属于页面上下文站点，按 manifest 声明的 matches 校验，而非 fetch 目标白名单。
+function isAllowedPageUrl(rawUrl) {
+  try {
+    const origin = new URL(rawUrl).origin;
+    return getPageUrlPatterns().some((pattern) => new URL(pattern).origin === origin);
+  } catch {
+    return false;
+  }
+}
+
 async function readJwtFromTab(tabId) {
   const results = await chrome.scripting.executeScript({
     target: { tabId },
@@ -261,7 +271,18 @@ async function listPageTabs() {
 }
 
 // 若没有可用的目标站点标签页，自动在后台创建一个，用户无需手动保持页面打开。
-async function ensurePageTab() {
+// 指定 pageUrl 时优先复用/打开该精确页面（含 hash），否则退回原有规则。
+async function ensurePageTab(pageUrl) {
+  if (pageUrl && isAllowedPageUrl(pageUrl)) {
+    const base = pageUrl.split("#")[0];
+    const tabs = await listPageTabs();
+    const found = tabs.find((t) => t.url && t.url.split("#")[0] === base);
+    if (found) return found;
+    const tab = await chrome.tabs.create({ url: pageUrl, active: false });
+    await waitForTabLoad(tab);
+    return tab;
+  }
+
   const existing = await listPageTabs();
   if (existing.length) return existing[0];
 
@@ -270,6 +291,11 @@ async function ensurePageTab() {
     throw new Error("未配置页面上下文站点，请检查 manifest.json 的 content_scripts.matches。");
   }
   const tab = await chrome.tabs.create({ url: firstPattern.replace(/\/\*$/, "/"), active: false });
+  await waitForTabLoad(tab);
+  return tab;
+}
+
+async function waitForTabLoad(tab) {
   await new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
       chrome.tabs.onUpdated.removeListener(listener);
@@ -285,7 +311,6 @@ async function ensurePageTab() {
     chrome.tabs.onUpdated.addListener(listener);
   });
   await sleep(800);
-  return tab;
 }
 
 // 在已登录的目标站点标签页页面上下文里发起 fetch，使 Origin/Referer/UA/Cookie 全部来自真实页面。
@@ -297,8 +322,14 @@ async function pageFetchInContext(request) {
   if (!["GET", "POST"].includes(method)) {
     throw new Error(`HTTP method is not allowed: ${method}`);
   }
-  const tab = await ensurePageTab();
-  const jwt = await findPageJwt();
+  const tab = await ensurePageTab(request.pageUrl);
+  let jwt = null;
+  try {
+    jwt = await readJwtFromTab(tab.id);
+  } catch {
+    // 当前标签页不可注入时回退到通用查找（含缓存）。
+  }
+  jwt = jwt || await findPageJwt();
   const headers = buildFetchHeaders(request.headers, jwt);
   const args = [{
     url: request.url,

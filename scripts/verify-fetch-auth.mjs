@@ -42,6 +42,8 @@ const pageWindow = {
 };
 
 let traeTabAvailable = true;
+let createdTabUrls = [];
+let lastCreatedTabId = 7;
 const localStore = { nativeHostManager: { webOrigins: [allowedOrigin] } };
 const backgroundFetchCalls = [];
 const pageFetchCalls = [];
@@ -92,19 +94,22 @@ context.chrome = {
     query: async ({ url }) => traeTabAvailable && url.includes("www.trae.cn")
       ? [{ id: 7, url: "https://www.trae.cn/home" }]
       : [],
-    create: async () => {
+    create: async (info) => {
+      createdTabUrls.push(info.url);
       traeTabAvailable = true;
-      return { id: 7, url: "https://www.trae.cn/" };
+      lastCreatedTabId = info.url.includes("inject-fail") ? 99 : 7;
+      return { id: lastCreatedTabId, url: info.url };
     },
     onUpdated: {
-      addListener(listener) { setTimeout(() => listener(7, { status: "complete" }), 0); },
+      addListener(listener) { setTimeout(() => listener(lastCreatedTabId, { status: "complete" }), 0); },
       removeListener() {}
     }
   },
   scripting: {
     executeScript: async (details) => {
       const { target, func, args = [] } = details;
-      if (target.tabId !== 7) return [];
+      if (target.tabId !== 7 && target.tabId !== 99) return [];
+      if (target.tabId === 99 && details.world !== "MAIN") throw new Error("tab not injectable");
       if (details.world === "MAIN") {
         const previousFetch = context.fetch;
         context.fetch = async (url, init) => {
@@ -172,6 +177,9 @@ await browserFetch({
 assert.equal(headerOf(backgroundFetchCalls.at(-1).init, "authorization"), undefined, "普通 fetch 仍不允许直接传 Authorization");
 assert.equal(headerOf(backgroundFetchCalls.at(-1).init, "x-evil"), undefined, "普通 fetch 仍拒绝其他自定义头");
 
+const sanitized = context.__bridgeTest.sanitizeHeaders({ "X-Group-Id": "g-1", Accept: "application/json" });
+assert.equal(sanitized["X-Group-Id"], "g-1", "x-group-id 应在请求头白名单内");
+
 assert.equal(isBridgeRequest({ type: "fetchWithJwt", url: targetUrl }), true);
 
 pageWindow.localStorage = makeStorageMap({ trae_auth_token: fakeJwt });
@@ -199,5 +207,19 @@ await assert.rejects(
   /URL is not allowed/,
   "未授权域名仍应被拒绝"
 );
+
+// 指定 pageUrl 时应精确复用/打开该页面（含 hash）。
+createdTabUrls = [];
+traeTabAvailable = false;
+const pageUrl = "https://www.trae.cn/dashboard#usage";
+await pageFetchInContext({ url: targetUrl, method: "GET", pageUrl });
+assert.equal(createdTabUrls.at(-1), pageUrl, "指定 pageUrl 时应按原样（含 hash）创建页面");
+
+// 当前标签页不可注入时应回退到 findPageJwt（缓存仍可用）。
+localStore.pageJwtCache = { jwt: fakeJwt, updatedAt: Date.now() };
+const fallbackCallsBefore = pageFetchCalls.length;
+const fallbackResult = await pageFetchInContext({ url: targetUrl, method: "GET", pageUrl: "https://www.trae.cn/inject-fail" });
+assert.equal(fallbackResult.status, 200, "读取当前页 JWT 失败时应回退到缓存");
+assert.equal(pageFetchCalls.length, fallbackCallsBefore + 1, "回退路径仍应完成页面上下文请求");
 
 console.log("验证通过：fetchWithJwt 在页面上下文发起请求，普通 fetch 边界不变，域名与页面前置条件均生效。");
