@@ -14,7 +14,12 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://www.trae.cn/*", "https://trae.cn/*"],
+      "matches": [
+        "https://www.trae.cn/*",
+        "https://trae.cn/*",
+        "https://www.minimax.cn/*",
+        "https://platform.minimax.cn/*"
+      ],
       "js": ["page-jwt-sync.js"],
       "run_at": "document_idle"
     }
@@ -25,7 +30,8 @@
     "nativeMessaging",
     "scripting",
     "storage",
-    "tabs"
+    "tabs",
+    "webRequest"
   ],
   "optional_host_permissions": [
     "http://*/*",

@@ -4,6 +4,23 @@ const nativeHosts = new Map();
 const STORAGE_KEY = "nativeHostManager";
 const AUTO_CONNECT_KEY = "nativeHostAutoConnect";
 const KEEPALIVE_ALARM = "nativeHostKeepalive";
+const MINIMAX_GROUP_ID_KEY = "observedMiniMaxGroupId";
+
+// 观察 MiniMax 页面自身发出的 x-group-id 请求头，作为分组 ID 来源。
+chrome.webRequest.onSendHeaders.addListener(
+  (details) => {
+    const header = (details.requestHeaders || []).find(
+      (item) => item.name.toLowerCase() === "x-group-id"
+    );
+    const value = typeof header?.value === "string" ? header.value.trim() : "";
+    if (!value) return;
+    void chrome.storage.local.set({
+      [MINIMAX_GROUP_ID_KEY]: { value, url: details.url, at: Date.now() }
+    });
+  },
+  { urls: ["https://www.minimax.cn/*", "https://platform.minimax.cn/*"] },
+  ["requestHeaders"]
+);
 
 async function isAutoConnectEnabled() {
   const result = await chrome.storage.local.get(AUTO_CONNECT_KEY);
@@ -213,6 +230,147 @@ async function readJwtFromTab(tabId) {
   });
   const jwt = results?.[0]?.result;
   return typeof jwt === "string" && jwt.trim() ? jwt.trim() : null;
+}
+
+// 此函数会被序列化后注入目标页面执行，必须完全自包含。
+// 只读取调用方显式列出的键，避免把整个页面存储暴露给本地 RPC 调用方。
+function extractPageStorage(keys) {
+  const result = {};
+  const storages = [];
+  try { storages.push(["local", window.localStorage]); } catch { /* storage may be blocked */ }
+  try { storages.push(["session", window.sessionStorage]); } catch { /* storage may be blocked */ }
+  for (const [scope, storage] of storages) {
+    for (const key of keys) {
+      let raw;
+      try { raw = storage.getItem(key); } catch { continue; }
+      if (raw === null || raw === undefined) continue;
+      let value = raw;
+      if (/^["']/.test(raw)) {
+        try { value = JSON.parse(raw); } catch { /* keep raw */ }
+      }
+      result[`${scope}:${key}`] = typeof value === "string" ? value : String(value);
+    }
+  }
+  return result;
+}
+
+async function readPageStorage(tabId, keys) {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: extractPageStorage,
+    args: [keys]
+  });
+  return results?.[0]?.result || {};
+}
+
+async function getPageStorage(request) {
+  const url = request.url || "https://www.minimax.cn/";
+  if (!isAllowedPageUrl(url)) {
+    throw new Error(`Page URL is not allowed: ${url}`);
+  }
+  const keys = Array.isArray(request.keys)
+    ? request.keys.slice(0, 20).map(String).filter(Boolean)
+    : [];
+  if (!keys.length) {
+    throw new Error("No storage keys requested.");
+  }
+  const tab = await ensurePageTab(url);
+  return readPageStorage(tab.id, keys);
+}
+
+async function getObservedMiniMaxGroupId() {
+  const result = await chrome.storage.local.get(MINIMAX_GROUP_ID_KEY);
+  const entry = result?.[MINIMAX_GROUP_ID_KEY];
+  return typeof entry?.value === "string" && entry.value.trim() ? entry.value.trim() : null;
+}
+
+// 分组 ID 由 MiniMax 页面自己发请求时带上；若尚未观测到，打开页面等待一次。
+async function getMiniMaxGroupId(request) {
+  let value = await getObservedMiniMaxGroupId();
+  if (value) return { groupId: value };
+
+  const url = request?.url || "https://platform.minimax.cn/console/home";
+  if (!isAllowedPageUrl(url)) {
+    throw new Error(`Page URL is not allowed: ${url}`);
+  }
+  await ensurePageTab(url);
+  for (let i = 0; i < 20; i += 1) {
+    await sleep(500);
+    value = await getObservedMiniMaxGroupId();
+    if (value) return { groupId: value };
+  }
+  return { groupId: null };
+}
+
+async function clearObservedMiniMaxGroupId() {
+  await chrome.storage.local.remove(MINIMAX_GROUP_ID_KEY);
+  return { cleared: true };
+}
+
+// 只返回键名，用于定位分组 ID 存放在哪个键，不暴露页面存储内容。
+function extractPageStorageKeys() {
+  const keys = new Set();
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      keys.add(`local:${window.localStorage.key(i)}`);
+    }
+  } catch { /* storage may be blocked */ }
+  try {
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      keys.add(`session:${window.sessionStorage.key(i)}`);
+    }
+  } catch { /* storage may be blocked */ }
+  return [...keys].sort();
+}
+
+async function listPageStorageKeys(request) {
+  const url = request.url || "https://www.minimax.cn/";
+  if (!isAllowedPageUrl(url)) {
+    throw new Error(`Page URL is not allowed: ${url}`);
+  }
+  const tab = await ensurePageTab(url);
+  const results = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: extractPageStorageKeys
+  });
+  return results?.[0]?.result || [];
+}
+
+// 读取调用方显式列出的页面全局变量，用于页面内存态鉴权信息。
+function extractPageGlobals(names) {
+  const result = {};
+  for (const name of names) {
+    try {
+      const value = window[name];
+      if (value === undefined || value === null) continue;
+      if (["string", "number", "boolean"].includes(typeof value)) {
+        result[name] = String(value);
+      } else {
+        result[name] = JSON.stringify(value);
+      }
+    } catch { continue; }
+  }
+  return result;
+}
+
+async function getPageGlobals(request) {
+  const url = request.url || "https://www.minimax.cn/";
+  if (!isAllowedPageUrl(url)) {
+    throw new Error(`Page URL is not allowed: ${url}`);
+  }
+  const names = Array.isArray(request.names)
+    ? request.names.slice(0, 20).map(String).filter(Boolean)
+    : [];
+  if (!names.length) {
+    throw new Error("No global names requested.");
+  }
+  const tab = await ensurePageTab(url);
+  const results = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: extractPageGlobals,
+    args: [names]
+  });
+  return results?.[0]?.result || {};
 }
 
 async function readJwtFromOpenTabs() {
@@ -425,6 +583,16 @@ async function handleHostRequest(message) {
       return pageFetchInContext(message);
     case "getCookieHeader":
       return { cookieHeader: await getCookieHeader(message.url) };
+    case "getPageStorage":
+      return getPageStorage(message);
+    case "listPageStorageKeys":
+      return listPageStorageKeys(message);
+    case "getPageGlobals":
+      return getPageGlobals(message);
+    case "getMiniMaxGroupId":
+      return getMiniMaxGroupId(message);
+    case "clearObservedMiniMaxGroupId":
+      return clearObservedMiniMaxGroupId();
     default:
       throw new Error(`Unsupported message type: ${message.type}`);
   }
@@ -435,7 +603,11 @@ function isBridgeRequest(message) {
     message &&
     typeof message === "object" &&
     typeof message.type === "string" &&
-    ["ping", "fetch", "fetchWithJwt", "getCookieHeader"].includes(message.type) &&
+    [
+      "ping", "fetch", "fetchWithJwt", "getCookieHeader", "getPageStorage",
+      "listPageStorageKeys", "getPageGlobals", "getMiniMaxGroupId",
+      "clearObservedMiniMaxGroupId"
+    ].includes(message.type) &&
     !("ok" in message)
   );
 }
@@ -584,6 +756,26 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }
     if (message?.type === "getCookieHeader") {
       sendResponse({ ok: true, result: await getCookieHeader(message.url) });
+      return;
+    }
+    if (message?.type === "getPageStorage") {
+      sendResponse({ ok: true, result: await getPageStorage(message) });
+      return;
+    }
+    if (message?.type === "listPageStorageKeys") {
+      sendResponse({ ok: true, result: await listPageStorageKeys(message) });
+      return;
+    }
+    if (message?.type === "getPageGlobals") {
+      sendResponse({ ok: true, result: await getPageGlobals(message) });
+      return;
+    }
+    if (message?.type === "getMiniMaxGroupId") {
+      sendResponse({ ok: true, result: await getMiniMaxGroupId(message) });
+      return;
+    }
+    if (message?.type === "clearObservedMiniMaxGroupId") {
+      sendResponse({ ok: true, result: await clearObservedMiniMaxGroupId() });
       return;
     }
     if (message?.type === "connectNative") {

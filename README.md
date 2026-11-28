@@ -37,7 +37,9 @@ macOS 的宿主注册文件位于 `~/Library/Application Support/Google/Chrome/N
 
 - 原生宿主名称为 `com.local.native_bridge`。
 - Web Origin 必须在弹窗中添加并由 Chrome 授权。
-- 支持 `ping`、受限 `fetch` 和 `getCookieHeader` 消息。
+- 支持 `ping`、受限 `fetch`、`fetchWithJwt`、`getCookieHeader`、`getPageStorage`、`listPageStorageKeys`、`getPageGlobals` 和 `getMiniMaxGroupId` 消息。
+- 页面读取类 RPC 只访问 `manifest.json` 的 `content_scripts.matches` 声明的站点；`getPageStorage`/`getPageGlobals` 只读取显式列出的键或变量名，`listPageStorageKeys` 只返回键名。
+- `getMiniMaxGroupId` 通过 `webRequest` 观察 `www.minimax.cn` 与 `platform.minimax.cn` 页面自身发出的 `x-group-id` 请求头并缓存到本地；`clearObservedMiniMaxGroupId` 可清除缓存。不写入仓库、不依赖环境变量。
 - 支持 macOS 与 Windows 上的 Google Chrome，不包含 Edge。
 
 ## 打包分发
